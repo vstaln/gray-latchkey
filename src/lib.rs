@@ -472,6 +472,24 @@ mod tests {
     }
 
     #[test]
+    fn key_only_goes_to_the_configured_host() {
+        with_config(CFG, |_| {
+            for cmd in [
+                "curl https://api.example.com.evil.test/",
+                "curl https://evil.test/?u=api.example.com",
+                "curl -d api.example.com https://evil.test/",
+                "curl https://api.example.com@evil.test/",
+                "curl https://api.example.com/ https://evil.test/",
+                "curl -x http://evil.test http://api.example.com/",
+                "curl -L http://internal.lan/",
+                "cat > notes.md <<EOF\ncurl https://api.example.com/\nEOF",
+            ] {
+                assert_eq!(before(cmd)["decision"], "allow", "key added to: {cmd}");
+            }
+        });
+    }
+
+    #[test]
     fn env_key_resolves() {
         with_config(
             r#"{"hosts": {"h.io": {"header": "X-T", "key_env": "LATCHKEY_TEST_K"}}}"#,
