@@ -20,14 +20,16 @@
 //! `key_env` (read at call time) is preferred; `key` stores a secret in
 //! plaintext config — supported, discouraged. Values are never logged.
 //!
-//! The rewrite is deliberately naive: a curl "window" runs from the `curl`
-//! token to the next `;` `|` `&` or newline. Quoted separators can shrink a
-//! window and cause a *missed* injection — fail-open, never a leak.
+//! Which calls may carry a key is decided in [`curl`]: every address in the
+//! call has to be the configured host, and anything unclear means no key.
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
+
+mod curl;
+use curl::{Rule, inject};
 
 /// Shorter secrets than this are still injected but can't be scrubbed from
 /// results safely (a 2-char replace would mangle real output).
@@ -53,14 +55,6 @@ fn config_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("latchkey")
         .join("config.json")
-}
-
-/// One configured host with its credential resolved, ready to inject.
-struct Rule {
-    host: String,
-    header: String,
-    prefix: String,
-    value: String,
 }
 
 /// Read config and resolve each host's key. `key_env` wins over `key`;
@@ -107,116 +101,6 @@ fn rules() -> Vec<Rule> {
         }
     }
     out
-}
-
-/// Shell words that may precede the real command without making `curl` an
-/// argument (`sudo curl`, `FOO=1 curl`, `env A=1 curl`, `time curl`).
-fn is_prefix_word(w: &str) -> bool {
-    w.contains('=')
-        || matches!(
-            w,
-            "sudo" | "command" | "env" | "time" | "nohup" | "exec" | "builtin"
-        )
-}
-
-/// Is the token starting at `pos` in command position — the first
-/// non-prefix word after a command boundary (`;` `|` `&` `(` newline or
-/// start)? `echo curl host` is NOT: `curl` there is an argument, and
-/// injecting would print the secret rather than send it.
-fn is_command_position(cmd: &str, pos: usize) -> bool {
-    let bytes = cmd.as_bytes();
-    // `pos` may sit mid-word (`/usr/bin/curl`); back up to the word start.
-    let mut ws = pos;
-    while ws > 0
-        && !matches!(
-            bytes[ws - 1],
-            b' ' | b'\t' | b';' | b'|' | b'&' | b'(' | b'\n'
-        )
-    {
-        ws -= 1;
-    }
-    let seg_start = cmd[..ws]
-        .rfind([';', '|', '&', '\n', '('])
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    cmd[seg_start..ws].split_whitespace().all(is_prefix_word)
-}
-
-/// Next `curl` token sitting in command position: word-boundaried (a `/`
-/// before it is fine — `/usr/bin/curl` counts) and followed by whitespace,
-/// a separator, or end.
-fn find_curl(cmd: &str, from: usize) -> Option<usize> {
-    let bytes = cmd.as_bytes();
-    let mut i = from;
-    while i + 4 <= bytes.len() {
-        // Byte-compare, never a str slice: `i` walks every index, so a
-        // `cmd[i..i+4]` slice panics when `i+4` lands inside a multi-byte
-        // char; a unicode command killed the sidecar mid-scan and every
-        // later tool call got "plugin policy unavailable".
-        if bytes[i..i + 4] == *b"curl" {
-            let before_ok = i == 0
-                || matches!(
-                    bytes[i - 1],
-                    b' ' | b'\t' | b';' | b'|' | b'&' | b'(' | b'/' | b'\n'
-                );
-            let after_ok = i + 4 == bytes.len()
-                || matches!(bytes[i + 4], b' ' | b'\t' | b'\n' | b';' | b'|' | b'&');
-            if before_ok && after_ok && is_command_position(cmd, i) {
-                return Some(i);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-/// End of the curl window: next `;` `|` `&` or newline (naive — quoted
-/// separators shrink the window, which fails open).
-fn window_end(cmd: &str, from: usize) -> usize {
-    cmd[from..]
-        .find([';', '|', '&', '\n'])
-        .map(|d| from + d)
-        .unwrap_or(cmd.len())
-}
-
-/// Does the window already carry this header? Any `Name:` mention counts —
-/// false positives just mean we don't inject.
-fn has_header(window: &str, name: &str) -> bool {
-    window
-        .to_ascii_lowercase()
-        .contains(&format!("{}:", name.to_ascii_lowercase()))
-}
-
-/// `'…'` with embedded `'` escaped as `'\''`.
-fn shell_sq(s: &str) -> String {
-    s.replace('\'', r"'\''")
-}
-
-/// Insert `-H '<Header>: <prefix><value>'` after every `curl` token whose
-/// window mentions a configured host and lacks that header.
-fn inject(cmd: &str, rules: &[Rule]) -> Option<String> {
-    let mut out = String::with_capacity(cmd.len() + 64);
-    let mut i = 0;
-    let mut changed = false;
-    while let Some(pos) = find_curl(cmd, i) {
-        let end = window_end(cmd, pos + 4);
-        let window = &cmd[pos..end];
-        out.push_str(&cmd[i..pos + 4]);
-        for r in rules {
-            if window.contains(&r.host) && !has_header(window, &r.header) {
-                out.push_str(&format!(
-                    " -H '{}: {}{}'",
-                    shell_sq(&r.header),
-                    shell_sq(&r.prefix),
-                    shell_sq(&r.value)
-                ));
-                changed = true;
-            }
-        }
-        i = pos + 4;
-    }
-    out.push_str(&cmd[i..]);
-    changed.then_some(out)
 }
 
 fn tool_before(params: &Value) -> Value {
@@ -308,8 +192,13 @@ fn run_command(argv: &[&str]) -> String {
             ("none".to_string(), false)
         };
         out.push_str(&format!(
-            "  {host:<28} {header:<16} key {src} ({})\n",
-            if set { "set" } else { "MISSING" }
+            "  {host:<28} {header:<16} key {src} ({}){}\n",
+            if set { "set" } else { "MISSING" },
+            if curl::is_valid_host(host) {
+                ""
+            } else {
+                " — never used: write just the host name, like api.example.com"
+            }
         ));
     }
     out.trim_end().to_string()
@@ -538,6 +427,20 @@ mod tests {
             assert!(text.contains("api.example.com") && text.contains("X-Api-Key"));
             assert!(!text.contains("sk-test-1234567890") && !text.contains("ik-abc"));
         });
+    }
+
+    #[test]
+    fn latchkey_flags_hosts_that_cannot_match() {
+        with_config(
+            r#"{"hosts": {"https://h.io/v1": {"key": "made-up"}, "h.io": {"key": "made-up"}}}"#,
+            |_| {
+                let text = run_command(&[]);
+                let flagged: Vec<&str> =
+                    text.lines().filter(|l| l.contains("never used")).collect();
+                assert_eq!(flagged.len(), 1, "{text}");
+                assert!(flagged[0].contains("https://h.io/v1"));
+            },
+        );
     }
 
     #[test]
